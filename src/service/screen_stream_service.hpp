@@ -55,6 +55,10 @@ public:
     /// 主线程换，mutex 保护
     void set_watermark(std::shared_ptr<std::vector<uint8_t>> bgra, int w, int h);
 
+    /// 推流参数在线调整（多会话非焦点降帧）：运行中改 fps 采集间隔，
+    /// quality 不动（SetStreamParams 被控端处理入口）；未运行则忽略
+    void set_fps_target(int fps);
+
     bool running() const { return running_.load(std::memory_order_acquire); }
     uint64_t total_dropped() const {
         return dropped_total_.load(std::memory_order_relaxed);
@@ -72,6 +76,7 @@ private:
     foundation::BoundedQueue<std::vector<uint8_t>> queue_{4};  // 只留最新帧（Doc10 §3）
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> dropped_total_{0};
+    std::atomic<int> fps_target_{0};  ///< 在线 fps 调整目标（0=无在线调整，用 opt.fps）
     std::thread capture_thread_;
     std::thread send_thread_;
 

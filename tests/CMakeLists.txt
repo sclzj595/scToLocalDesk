@@ -14,6 +14,7 @@ add_executable(sc_localdesk_tests
     test_file_service.cpp
     test_crypto.cpp
     test_alias_service.cpp
+    test_control_session.cpp
 )
 
 target_include_directories(sc_localdesk_tests PRIVATE

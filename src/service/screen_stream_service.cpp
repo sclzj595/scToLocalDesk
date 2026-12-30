@@ -65,6 +65,7 @@ bool ScreenStreamService::start(SendFn send, const Options& opt) {
     queue_.reopen();
     queue_.clear();
     dropped_total_.store(0, std::memory_order_relaxed);
+    fps_target_.store(0, std::memory_order_relaxed);  // 上次会话的在线调整不复用
     running_.store(true, std::memory_order_release);
     // SendFn 值拷贝两份（capture_loop 不发送但签名保留；此前 std::move 后
     // send_thread 拿到空 function，首帧 bad_function_call → terminate）
@@ -90,6 +91,17 @@ void ScreenStreamService::set_watermark(std::shared_ptr<std::vector<uint8_t>> bg
              wm_ != nullptr
                  ? "会话水印已启用 " + std::to_string(w) + "x" + std::to_string(h)
                  : "会话水印已清除");
+}
+
+void ScreenStreamService::set_fps_target(int fps) {
+    // 多会话非焦点降帧（SetStreamParams）：仅改 fps 采集间隔，quality 不动。
+    // 原子写由采集线程逐 tick 消费；未运行则忽略（下次 start 以 opt.fps 起）
+    if (!running_.load(std::memory_order_acquire) || fps <= 0) {
+        return;
+    }
+    fps_target_.store(fps, std::memory_order_relaxed);
+    SCLD_LOG(log_, LogLevel::Info, "stream",
+             "推流 fps 目标在线调整 " + std::to_string(fps));
 }
 
 void ScreenStreamService::capture_loop(SendFn send, Options opt) {
@@ -146,7 +158,10 @@ void ScreenStreamService::capture_loop(SendFn send, Options opt) {
         }
         else {
             cur_quality = std::min(opt.quality, 85);
-            cur_fps = opt.fps > 0 ? opt.fps : 15;
+            // 升档恢复基准：在线调整目标优先（多会话非焦点降帧后升档
+            // 不回落到会话初始 opt.fps），无在线调整用会话初始值
+            const int base_fps = fps_target_.load(std::memory_order_relaxed);
+            cur_fps = base_fps > 0 ? base_fps : (opt.fps > 0 ? opt.fps : 15);
             SCLD_LOG(log_, LogLevel::Info, "stream",
                      "自适应升档恢复 quality=" + std::to_string(cur_quality)
                          + " fps=" + std::to_string(cur_fps)
@@ -175,6 +190,16 @@ void ScreenStreamService::capture_loop(SendFn send, Options opt) {
     };
 
     while (running_.load(std::memory_order_acquire)) {
+        // 在线 fps 调整（多会话非焦点降帧，SetStreamParams 消费点）：逐 tick
+        // 检查，变化即重算间隔并重锚 next_tick（防按旧间隔追帧连发）。
+        // 降档期（tier==1）与自适应口径一致取 min(目标,10)
+        const int want_fps = fps_target_.exchange(0, std::memory_order_relaxed);
+        if (want_fps > 0) {
+            cur_fps = cur_tier == 1 ? std::min(want_fps, 10) : want_fps;
+            interval = std::chrono::milliseconds(1000 / std::max(1, cur_fps));
+            budget_ms = static_cast<double>(interval.count());
+            next_tick = std::chrono::steady_clock::now() + interval;
+        }
         next_tick += interval;
         {
             foundation::ScopedPerf sp(frame_perf);   // grab+encode 全程计时

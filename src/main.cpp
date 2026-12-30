@@ -349,6 +349,12 @@ int main(int argc, char* argv[]) {
     auto transport = std::make_shared<WsTransport>(QStringLiteral("scToLocalDesk"));
     auto sessions = std::make_shared<RemoteSessionService>(
         transport, manualAuth, unattendedAuth, crypto, aliases, bus, logger);
+    // 出站会话独立传输（多会话第 1 步）：每路 ControlSession 一个 WsTransport，
+    // 与被控监听传输分离（connect_client 不再顶替 server 连接）；
+    // connect_to_peer 均由 UI 线程触发，工厂在主线程构造满足 Qt 亲和
+    sessions->set_transport_factory([] {
+        return std::make_shared<WsTransport>(QStringLiteral("scToLocalDesk"));
+    });
     sessions->set_stream_params(cfg.fps, cfg.jpeg_quality);
     sessions->set_trust_store(&trust_store);  // 已信任设备免确认直连（Doc18 §3.2）
     sessions->set_blacklist(&blacklist_store);  // 黑名单命中静默丢弃（Doc19 §3.4）

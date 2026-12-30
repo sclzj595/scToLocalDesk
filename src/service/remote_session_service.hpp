@@ -1,8 +1,12 @@
 // ============================================================
 // scToLocalDesk | src/service/remote_session_service.hpp
-// 远程会话服务：单会话状态机 + 鉴权路由（Doc09）
-//   Idle ─▶ PendingApprove{WaitForUser | WaitForUnattended} ─▶ Running ─▶ Closing ─▶ Idle
-// 控制端链路：connect_to_peer → Connected → REQUEST_CONNECT → (挑战应答|人工弹窗) → Running
+// 远程会话服务（门面）：被控端监听/鉴权 + 控制端出站会话容器（Doc09）
+//   被控端：Idle ─▶ PendingApprove{WaitForUser | WaitForUnattended} ─▶ Running ─▶ Closing ─▶ Idle
+//   控制端：出站链路抽取为 ControlSession（多会话第 1 步），本步解锁
+//   多会话（XShell 式标签页）：sessions_ 容器按并发上限（默认 8）持多路
+//   出站会话；新增按 session_id 的 close/send/focus API 与标签 UI 对接。
+//   旧无 id API（close_session/send_input_event 等）保留代理到「最近活动
+//   会话」向后兼容（V2 清理）
 // 被控端链路：start_listening → REQUEST_CONNECT 到达 → 路由鉴权 → APPROVED/REJECT
 // 鉴权红线：APPROVED 前不推画面 / 不收键鼠 / 不收文件
 // ============================================================
@@ -29,6 +33,7 @@ namespace sc::localdesk {
 class IAuthenticator;
 class UnattendedPasswordAuthenticator;
 class AliasService;
+class ControlSession;  ///< 控制端出站会话（多会话第 1 步抽取）
 class FileService;
 class ScreenStreamService;
 class InputService;
@@ -49,7 +54,7 @@ struct MouseKeyBody;
 
 /// 人工确认弹窗超时（PRD 确认三件套）：超时自动拒绝，对端收 REJECT(Timeout)
 constexpr int kConfirmTimeoutSec = 30;
-constexpr int kOutboundWaitSec = 35;  // 控制端等确认上限：>对端 30s 看门狗，让其 REJECT 先到
+// kOutboundWaitSec（控制端等确认上限）随出站链路迁移至 control_session.hpp
 
 // 协议枚举直接以短名暴露给服务层
 using protocol::CloseReason;
@@ -168,6 +173,12 @@ public:
         main_poster_ = std::move(poster);
     }
 
+    /// 出站传输工厂注入（多会话第 1 步）：connect_to_peer 时按会话新建
+    /// ITransport（Qt 装配层注入 WsTransport 构造器；须在 UI 线程调用）
+    void set_transport_factory(std::function<std::shared_ptr<ITransport>()> factory) {
+        transport_factory_ = std::move(factory);
+    }
+
     /// 应用设置页推流参数（Doc17 session.fps / session.jpeg_quality）
     void set_stream_params(int fps, int quality);
 
@@ -184,9 +195,7 @@ private:
     void handle_key_sync(const uint8_t* body, size_t len);  ///< 密钥协商应答（PRD 会话加密）
     void finish_auth_proof(bool ok, const std::string& challenge);  ///< 校验完成回投（仅主线程）
     void handle_request_connect(const protocol::RequestConnectBody& req);
-    void handle_auth_challenge(const uint8_t* body, size_t len);   ///< 控制端收挑战
     void handle_auth_proof(const uint8_t* body, size_t len);       ///< 被控端收证明
-    void send_request_connect();                                   ///< 控制端连接后发申请
     void enter_running(bool unattended);
     void reset_to_idle();
     void publish_request_event(const std::string& peer_alias, bool auto_approved);
@@ -201,10 +210,18 @@ private:
     /// 武装确认看门狗（PRD 确认三件套）：kConfirmTimeoutSec 内弹窗未消费
     /// 则自动拒绝。前置：调用方不持锁（内部 join 旧线程需让路）
     void arm_confirm_watchdog(uint64_t my_seq);
-    /// 武装控制端出站看门狗：发起协助后 kOutboundWaitSec 内未收到
-    /// Approved/Rejected（对端忙/离线/REJECT 丢失）则复位 Idle，
-    /// 根治「没连接但一直提示有会话」卡死（2026-10-28 双机实战踩坑）
-    void arm_outbound_watchdog(uint64_t my_seq);
+
+    // ---------------- 控制端出站会话容器（多会话第 1 步） ----------------
+
+    /// 活动出站会话（首个非 Idle）；无则空。只查不收割——收割仅在门面
+    /// 入口（connect_to_peer/close_session）进行，避免在会话自身调用栈上
+    /// 析构对象
+    std::shared_ptr<ControlSession> active_control_session() const;
+    /// 收割已结束（Idle）出站会话：erase 触发 ControlSession 析构（内部
+    /// join 看门狗线程）。仅可在门面入口（UI 线程）调用
+    void sweep_finished_sessions();
+    /// 是否存在活动（非 Idle）出站会话（前置：调用方已持 mtx_）
+    bool has_active_control() const;
 
 public:
     /// 控制端取消连接（PRD P7）：拨号/等确认期可取消；Running 不响应
@@ -213,8 +230,38 @@ public:
     std::string last_peer() const {
         return last_peer_;
     }
-    /// 是否可发起新会话（PRD P7 防重复）：单会话红线，Idle 才可发起
+    /// 是否可发起新会话（多会话）：活动出站会话数 < 上限即可发起
     bool can_start_control() const;
+
+    // ---------------- 多会话按 id API（XShell 式标签页） ----------------
+
+    /// 活动出站会话 id 列表（创建序；非 Idle 均算，含 Closing）
+    std::vector<std::string> active_control_ids() const;
+    /// 按 id 查会话（容器内未收割会话，含已 Idle 待收割）；无则空
+    std::shared_ptr<ControlSession> session_by_id(const std::string& id) const;
+    /// 别名是否已有在途（非 Idle）会话——防重复开同设备（对方正忙式提示）
+    bool has_active_session_for(const std::string& alias) const;
+    /// 按 id 断开指定会话（标签 ✕）；无此会话返回 false。
+    /// Evt_SessionClosed 由 ControlSession 发布（PRD P8 口径不变）
+    bool close_session_by_id(const std::string& id,
+                             CloseReason reason = CloseReason::Normal,
+                             SessionEndReason end_reason = SessionEndReason::Normal);
+    /// 按 id 向指定会话发键鼠（标签页画面只向自己的会话发）；无此会话返回 false
+    bool send_input_event_to(const std::string& id, const protocol::MouseKeyBody& mk);
+    /// 按 id 向指定会话发剪贴板文本；无此会话返回 false
+    bool send_clipboard_to(const std::string& id, const std::string& text);
+    /// 焦点会话声明（多会话非焦点降帧）：指定会话恢复满帧，其余降帧；
+    /// 空 id = 全部降帧（无标签焦点）。Active 期发 SetStreamParams 控制
+    void set_focus_session(const std::string& id);
+    /// 并发出站会话上限（XShell 式标签页，默认 8）；下限 1
+    void set_session_limit(int n) {
+        session_limit_ = n < 1 ? 1 : n;
+    }
+    int session_limit() const {
+        return session_limit_;
+    }
+    /// 一键断开全部出站会话（托盘「断开所有远程会话」）；被控端在途会话照旧
+    void close_all_sessions(CloseReason reason = CloseReason::Normal);
 
     /// 本端是否控制端（画面页空态分流：Controller 等画面 /
     /// Controlled 被控提示）；仅 Running 期有实义，Idle 恒 false
@@ -238,15 +285,6 @@ public:
     std::shared_ptr<foundation::EventBus> bus_;
     std::shared_ptr<foundation::ILogger> log_;
 
-    // 控制端待发申请上下文（connect 成功后由 Connected 回调消费）
-    struct PendingConnect
-    {
-        std::string alias;
-        bool unattended{false};
-        std::string password;  ///< 明文瞬态：proof 发送后立即清除（Doc16 §2.4）
-        bool valid{false};
-    };
-
     mutable std::mutex mtx_;
     SessState state_{SessState::Idle};
     Role role_{Role::Controlled};
@@ -255,13 +293,20 @@ public:
     std::string session_id_;
     std::string peer_alias_;
     std::string pending_challenge_;   ///< 被控端已签发挑战 hex
-    PendingConnect pending_connect_;  ///< 控制端待发申请
     bool listening_{false};
     bool read_only_{false};  ///< 只读模式（被控端审批决定；Running 期推给 input_，
                              ///  控制端则为对端告知值供 UI 徽标；持锁读写，Idle 清）
     std::atomic<int64_t> session_seq_{0};
     std::function<bool(const std::string&, uint16_t)> self_ip_checker_;  ///< 自连拦截判定（空=不拦）
     std::string last_peer_;  ///< 最近发起目标（重连用；连接期赋值）
+
+    // 控制端出站会话容器（多会话第 1 步）：connect_to_peer 时创建，本步
+    // 仍限 1 路（非空即拒绝新发起，保持现状语义）；已结束会话在门面入口收割
+    std::vector<std::shared_ptr<ControlSession>> sessions_;
+    /// 出站传输工厂（装配层注入）：每路 ControlSession 独占一条出站连接，
+    /// 与被控监听传输分离（connect_client 不再顶替 server 连接）。
+    /// 未注入则 connect_to_peer 拒绝发起（headless/单测无出站诉求）
+    std::function<std::shared_ptr<ITransport>()> transport_factory_;
 
     // 会话密钥协商（PRD 会话加密）：Running 时生成临时密钥对 + nonce，
     // KEY_SYNC 交换派生 AES-256-GCM 会话密钥；encrypted_ 为收发激活开关

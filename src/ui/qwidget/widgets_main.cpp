@@ -216,6 +216,12 @@ int main(int argc, char* argv[]) {
     auto manual_auth = std::make_shared<ManualConfirmAuthenticator>();
     auto sessions = std::make_shared<RemoteSessionService>(
         transport, manual_auth, unattended_auth, crypto, aliases, bus, logger);
+    // 出站会话独立传输（多会话第 1 步）：每路 ControlSession 一个 WsTransport，
+    // 与被控监听传输分离（connect_client 不再顶替 server 连接）；
+    // connect_to_peer 均由 UI 线程触发，工厂在主线程构造满足 Qt 亲和
+    sessions->set_transport_factory([] {
+        return std::make_shared<WsTransport>(QStringLiteral("scToLocalDesk"));
+    });
     // PBKDF2 异步收尾回投主线程（服务层 Qt-free，投递能力装配层注入；
     // 校验后的状态迁移/事件发布必须在主线程——bus 订阅方含 Qt 模型）
     sessions->set_main_poster([](std::function<void()> fn) {

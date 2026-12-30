@@ -249,3 +249,24 @@ stateDiagram-v2
 3. **MultiEffect 降级** → 判定：Qt ≥6.5 才注册 GlassBlurEffect（import QtQuick.Effects）；Qt 6.2 上 `layer.active` 恒 false，GlobalGlass 自动退化**纯色半透底**（非无效果，是半透玻璃观感），Globals 禁 import Effects 已成文。
 4. **水印可绕过担忧** → 不成立：水印在**采集帧内**叠加（QImage 合成进推流），非 QML 覆盖层；截图/录屏均带水印。
 5. **连接码"6~8 位可刷新"** → 实况 9 位指纹派生固定；"可刷新"列为 P3 新需求（需联动信任失效）。
+
+## 13. 实施进度台账（2026-11-02）
+
+| 批次 | 内容 | 状态 | 提交 |
+|---|---|---|---|
+| P0 | audit.log 分流（七列固定格式+滚动）、黑名单（静默丢弃+双端 UI）、锁屏自动拒（Win OpenInputDesktop / Linux D-Bus，fail-open）、信任管理页（吊销/清空/备注+审计） | ✅ 完成 | 684292f |
+| P1 | 占位帧（CaptureErr 枚举+flags 帧尾 1B 向后兼容+会话保持）、错误文案映射（error_text.hpp 员工视图）、只读模式（Approved 1B+双端徽标）、版本协商（kProtoVersion=1） | ✅ 完成 | 48d6296 |
+| P2 | 文件队列（max_parallel 默认 3）、剪贴板同步（0x07 接通+回环防抖+隐私开关）、冲突三选项（会话级记忆）、.scpart 原子转正、可执行后缀拦截、目录递归（is_dir flags+逐级 name_safe 防穿越）、跨子网手动添加设备、headless 冒烟 5 项 | ✅ 完成 | 951cddb / cb16896 |
+| P3 | 缩放三模式（fit/stretch/1:1+中键平移）、光标合成进帧（DrawIconEx/XFixes）、自适应画质（5s 窗口两档防振荡）、托盘断开全部+冻结键鼠（四重逃生）、日志目录入口 | ✅ 完成 | 502ea57 内 |
+| i18n | 中英双语：396 条全 finished、translations.qrc 入库、语言下拉重启生效；顺带修 2 个 QML 语法错误（设备列表页 Popup 顶层化） | ✅ 完成 | 502ea57 |
+| 遗留清项 | 单实例两档（per_exe/global）、headless 单实例、Linux SIGTERM 自管道优雅退出、打开日志目录 | ✅ 完成 | 2241356 |
+
+**待验（Ubuntu 主机挂起中，恢复后执行）**：
+1. `git pull` + build-linux 全量重编（P2 后半至 P3 全部 Linux 侧改动未过本机编译）
+2. SIGTERM/SIGINT 优雅退出日志、headless flock 路径、GUI global 档双开唤起
+3. XFixes 光标合成实测、XGrab 冻结实测（GNOME 托盘抓取注意项见 input_blocker 头注释）
+4. 补装 `qml6-module-qtquick-dialogs`
+5. 双机回归：信任/黑名单/锁屏拒/只读/目录传输/剪贴板跨机
+6. soak 8h（通过标准：内存增长 <50MB、drop=0、零重连失败）
+
+**明确不做（V1.x）**：连接码手动刷新（联动信任失效设计未定）、视频录制/带宽限速/AD 域插件（接口已预留）、图片/文件剪贴板。

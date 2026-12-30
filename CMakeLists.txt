@@ -46,6 +46,7 @@ set(SCLD_CORE_SOURCES
     src/service/app_config.cpp
     src/service/id_service.cpp
     src/service/remote_session_service.cpp
+    src/service/control_session.cpp
     src/service/screen_stream_service.cpp
     src/service/file_service.cpp
     src/service/trust_store.cpp
@@ -210,6 +211,7 @@ if(SCTOLOCALDESK_BUILD_QT_APP)
         set(SCLD_QML_SOURCES
             src/main.cpp
             src/ui/qml.qrc
+            src/ui/translations.qrc
             src/platform/qt_adapter/qt_event_bridge.cpp
             src/platform/qt_adapter/device_list_model.cpp
             src/ui/qwidget/glass_theme.cpp
@@ -242,6 +244,7 @@ if(SCTOLOCALDESK_BUILD_QT_APP)
                 src/platform/win32/single_instance.cpp
                 src/platform/win32/auto_start.cpp
                 src/platform/win32/input_injector.cpp
+                src/platform/win32/input_blocker.cpp
                 src/platform/win32/system_info.cpp
                 src/platform/win32/crash_reporter.cpp
                 src/platform/win32/session_lock.cpp
@@ -249,10 +252,12 @@ if(SCTOLOCALDESK_BUILD_QT_APP)
         else()
             # Linux（Doc18 P6）：system_info 走 POSIX 实现；注入器 XTest
             # （dlopen libXtst 运行时加载）；自启动 .desktop；CrashReporter
-            # 用 core-dump 承接存根（同文件 #else 分支）；锁屏探测 D-Bus
+            # 用 core-dump 承接存根（同文件 #else 分支）；锁屏探测 D-Bus；
+            # 键鼠冻结 X11 抓取（X11 已随采集链路链接）
             target_sources(scToLocalDesk PRIVATE
                 src/platform/linux/system_info_linux.cpp
                 src/platform/linux/input_injector_linux.cpp
+                src/platform/linux/input_blocker.cpp
                 src/platform/linux/auto_start_linux.cpp
                 src/platform/linux/session_lock.cpp
                 src/platform/win32/crash_reporter.cpp
@@ -305,6 +310,7 @@ if(SCTOLOCALDESK_BUILD_WIDGETS_APP)
             src/ui/qwidget/glass_theme.cpp
             src/ui/qwidget/glass_panel.cpp
             src/ui/qwidget/main_window.cpp
+            src/ui/translations.qrc
             src/ui/qwidget/pages/pages.h           # AUTOMOC：pages.cpp 拆分后需显式列入以生成 moc
             src/ui/qwidget/pages/toggle_switch.cpp
             src/ui/qwidget/pages/device_list_page.cpp
@@ -335,6 +341,7 @@ if(SCTOLOCALDESK_BUILD_WIDGETS_APP)
                 src/platform/win32/single_instance.cpp
                 src/platform/win32/auto_start.cpp
                 src/platform/win32/input_injector.cpp
+                src/platform/win32/input_blocker.cpp
                 src/platform/win32/system_info.cpp
                 src/platform/win32/crash_reporter.cpp
                 src/platform/win32/session_lock.cpp

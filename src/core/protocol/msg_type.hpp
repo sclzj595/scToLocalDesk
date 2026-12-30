@@ -30,6 +30,7 @@ enum class CtrlSubType : uint8_t {
     Keepalive      = 0x05,
     AuthChallenge  = 0x06,  ///< salt(16B)+challenge(16B)（无人值守；salt 供控制端派生 K）
     AuthProof      = 0x07,  ///< 32B HMAC
+    SetStreamParams = 0x08, ///< 推流参数在线调整（Body: 1B fps 目标；多会话非焦点降帧）
 };
 
 /// REJECT reason（Doc05 §3）

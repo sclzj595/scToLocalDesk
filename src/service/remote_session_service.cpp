@@ -19,6 +19,7 @@
 #include "foundation/logger/ilogger.hpp"
 #include "service/alias_service.hpp"
 #include "service/blacklist_store.hpp"
+#include "service/control_session.hpp"
 #include "service/file_service.hpp"
 #include "service/input_service.hpp"
 #include "service/screen_stream_service.hpp"
@@ -192,108 +193,41 @@ bool RemoteSessionService::can_start_control() const {
 
 bool RemoteSessionService::connect_to_peer(const std::string& alias, bool unattended,
                                            const std::string& password) {
-    if (aliases_ == nullptr || transport_ == nullptr) {
-        return false;
-    }
-    DeviceInfo peer;
-    if (!aliases_->resolve(alias, peer)) {
-        SCLD_LOG(log_, LogLevel::Warn, "session", "[alias=" + alias + "] 内网未找到该设备");
-        return false;
-    }
-    // 自连拦截二道防线（别名口径，先于 IP 判定）：连接名=本机（如信任缓存
-    // 存了自己的历史垃圾条目）直接拒绝，不依赖 IP/端口推导
-    if (alias == aliases_->self_alias()) {
+    // 出站链路已抽取为 ControlSession（多会话第 1 步）：本门面只做
+    // 单会话红线判定 + 会话创建/登记，拨号/申请/看门狗全部在会话内
+    if (transport_factory_ == nullptr) {
         SCLD_LOG(log_, LogLevel::Warn, "session",
-                 "[alias=" + alias + "] 目标为本机别名，拒绝连接");
-        Evt_ConnectDenied e;
-        e.device_alias = alias;
-        e.reason = "不允许连接本机";
-        bus_->publish(e);
+                 "发起协助失败：出站传输工厂未注入（装配层需 set_transport_factory）");
         return false;
     }
-    // 自连拦截（PRD 连接黑名单）：目标 IP 属本机网卡集合 且 端口=本机监听端口
-    // → 本地拒绝不发网络包；同机双实例（端口不同）/虚拟机均放行
-    if (self_ip_checker_ && self_ip_checker_(peer.ip, peer.port)) {
-        SCLD_LOG(log_, LogLevel::Warn, "session",
-                 "[alias=" + alias + "] 目标 " + peer.ip + ":"
-                     + std::to_string(peer.port) + " 为本机自身，拒绝连接");
-        Evt_ConnectDenied e;
-        e.device_alias = alias;
-        e.reason = "不允许连接本机";
-        bus_->publish(e);
-        return false;
-    }
-    // 单会话红线：控制端同时只发起一路（Doc09 §3.4）
+    sweep_finished_sessions();  // 收割上次已结束会话，腾出单会话名额
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        if (state_ != SessState::Idle) {
+        // 单会话红线：控制端同时只发起一路（Doc09 §3.4）——入站占用
+        //（state_ != Idle）与出站在途（sessions_ 非空）均拒绝，静默返回
+        //（占用提示由桥层预判 state 后自行发布，与本门面行为一致）
+        if (state_ != SessState::Idle || !sessions_.empty()) {
             return false;
         }
+    }
+    auto session = std::make_shared<ControlSession>(
+        transport_factory_(), crypto_, aliases_, bus_, log_);
+    session->set_file_service(files_);
+    session->set_input_service(input_);
+    session->set_audit_logger(audit_);
+    session->set_self_ip_checker(self_ip_checker_);
+    // 别名解析/自连拦截在会话内完成：失败（含 Evt_ConnectDenied 已发布）
+    // 不登记进容器，门面直接回落 false（与抽取前返回值语义一致）
+    if (!session->connect(alias, unattended, password)) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        sessions_.push_back(session);
         role_ = Role::Controller;
-        state_ = SessState::WaitForUser;  // 占位：防并发二次发起
-        pending_connect_.alias = alias;
-        pending_connect_.unattended = unattended;
-        pending_connect_.password = password;
-        pending_connect_.valid = true;
     }
-    transport_->connect_client(peer.ip, peer.port);
-    session_id_ = make_session_id();
     last_peer_ = alias;  // 重连按钮数据源（PRD P7）
-    SCLD_LOG(log_, LogLevel::Info, "session",
-             "[session_id=" + session_id_ + "][alias=" + alias + "] 发起协助 unattended="
-                 + (unattended ? "1" : "0"));
-    if (bus_ != nullptr) {
-        Evt_ConnectStateChanged e;
-        e.stage = "connecting";
-        e.alias = alias;
-        e.timestamp_us = now_us();
-        bus_->publish(e);
-    }
-    // 出站看门狗：拨号失败/对端忙/REJECT 丢失 → 35s 复位 Idle，
-    // 根治「明明没连接但一直提示有会话」状态卡死（双机实战踩坑）。
-    // 换代次须在锁内，join 旧线程须在锁外（旧线程退出前要抢锁查 pred，
-    // 持锁 join = 等自己放锁，死锁）
-    uint64_t my_seq = 0;
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        ++confirm_seq_;  // 作废旧代次看门狗
-        my_seq = confirm_seq_;
-    }
-    arm_outbound_watchdog(my_seq);
     return true;
-}
-
-void RemoteSessionService::send_request_connect() {
-    PendingConnect pc;
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        pc = pending_connect_;
-        pending_connect_ = {};
-        if (pc.alias.empty()) {
-            return;
-        }
-    }
-    peer_alias_ = pc.alias;
-    const uint8_t flags = pc.unattended ? protocol::connect_flags::kUnattended : 0x00;
-    // PRD P7 状态流转：REQUEST_CONNECT 已发 → 控制端"等待对方确认"（取消可退出）
-    if (role_ == Role::Controller && bus_ != nullptr) {
-        Evt_ConnectStateChanged e;
-        e.stage = "wait_confirm";
-        e.alias = pc.alias;
-        e.timestamp_us = now_us();
-        bus_->publish(e);
-    }
-    // 协议语义：REQUEST_CONNECT.body.alias = 发起方（本机）别名——被控端弹窗
-    // 展示"谁在请求"与信任反查 peer_code 都依赖它；发目标别名会让被控端
-    // 把自己当请求方（弹窗显示错名 + 信任直连永远反查失败）
-    transport_->send_binary(protocol::build_request_connect(
-        aliases_->self_alias(), flags, protocol::kProtoVersion));
-    // 密码暂存到连接上下文：AUTH_CHALLENGE 到达时派生 proof 后立即清除
-    if (pc.unattended && !pc.password.empty()) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        pending_connect_.alias = pc.alias;
-        pending_connect_.password = pc.password;  // 仅留密码供挑战应答
-    }
 }
 
 void RemoteSessionService::approve(bool read_only) {
@@ -336,6 +270,14 @@ void RemoteSessionService::reject(RejectReason reason) {
 
 void RemoteSessionService::close_session(CloseReason reason,
                                          SessionEndReason end_reason) {
+    // 出站会话在途：代理给 ControlSession（Evt_SessionClosed 由会话发布）
+    sweep_finished_sessions();
+    std::shared_ptr<ControlSession> s = active_control_session();
+    if (s != nullptr) {
+        s->close(reason, end_reason);
+        sweep_finished_sessions();  // 会话可能已同步结束，就地收割
+        return;
+    }
     std::string sid;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -368,6 +310,13 @@ void RemoteSessionService::close_session(CloseReason reason,
 }
 
 bool RemoteSessionService::send_business_frame(const std::vector<uint8_t>& frame) {
+    // 出站会话在途：代理（控制端文件/剪贴板/键鼠出站经 FileService 回调到此处）
+    {
+        std::shared_ptr<ControlSession> s = active_control_session();
+        if (s != nullptr) {
+            return s->send_business_frame(frame);
+        }
+    }
     std::lock_guard<std::mutex> lk(mtx_);
     if (state_ != SessState::Running) {  // 鉴权红线：Running 前不发业务帧
         return false;
@@ -391,10 +340,24 @@ bool RemoteSessionService::send_business_frame(const std::vector<uint8_t>& frame
 }
 
 bool RemoteSessionService::send_input_event(const protocol::MouseKeyBody& mk) {
+    // 控制端出站会话在途：键鼠帧走会话自己的传输（与被控监听分离）
+    {
+        std::shared_ptr<ControlSession> s = active_control_session();
+        if (s != nullptr) {
+            return s->send_input_event(mk);
+        }
+    }
     return send_business_frame(protocol::build_mouse_key(mk));
 }
 
 bool RemoteSessionService::send_clipboard(const std::string& text) {
+    // 控制端出站会话在途：剪贴板走会话自己的传输与会话级审计去重
+    {
+        std::shared_ptr<ControlSession> s = active_control_session();
+        if (s != nullptr) {
+            return s->send_clipboard(text);
+        }
+    }
     if (text.empty() || text.size() > protocol::kClipboardMaxBytes) {
         return false;
     }
@@ -420,6 +383,22 @@ void RemoteSessionService::audit_clipboard_once() {
 }
 
 RemoteSessionService::SessState RemoteSessionService::state() const {
+    // 出站会话在途：映射 ControlSession 状态（Connecting/Authing→WaitForUser，
+    // Active→Running，Closing→Closing）——UI 观测口径与抽取前完全一致
+    std::shared_ptr<ControlSession> s = active_control_session();
+    if (s != nullptr) {
+        switch (s->state()) {
+        case ControlSession::State::Connecting:
+        case ControlSession::State::Authing:
+            return SessState::WaitForUser;
+        case ControlSession::State::Active:
+            return SessState::Running;
+        case ControlSession::State::Closing:
+            return SessState::Closing;
+        case ControlSession::State::Idle:
+            break;
+        }
+    }
     std::lock_guard<std::mutex> lk(mtx_);
     return state_;
 }
@@ -550,22 +529,21 @@ void RemoteSessionService::on_transport_message(
 }
 
 void RemoteSessionService::on_transport_state(TransportState st) {
-    if (st == TransportState::Connected) {
-        // 控制端：连接建立 → 发送 REQUEST_CONNECT（Doc05 §4.1）
-        send_request_connect();
-    }
-    else if (st == TransportState::Error) {
+    if (st == TransportState::Error) {
         close_session(CloseReason::Error, SessionEndReason::NetworkError);
     }
     else if (st == TransportState::Idle) {
         // 对端断开（PRD P8 断连通知）：Running 收尾 + 等确认期复位弹窗，
-        // 非 Idle 一律发 SessionClosed 供 UI 收连接条/提示
+        // 非 Idle 一律发 SessionClosed 供 UI 收连接条/提示。出站会话在途时
+        // close_session 会代理给 ControlSession（监听链路对端断开不误杀）
         const SessState cur = state();
         if (cur != SessState::Idle) {
             SCLD_LOG(log_, LogLevel::Warn, "session", "对端连接断开，会话复位");
             close_session(CloseReason::Normal, SessionEndReason::PeerQuit);
         }
     }
+    // Connected（监听链路入站连接建立）：控制端"连接后发申请"已随出站
+    // 链路迁入 ControlSession，被控端无需动作
 }
 
 // ---------------- SESSION_CTRL 处理 ----------------
@@ -639,38 +617,23 @@ void RemoteSessionService::handle_session_ctrl(const uint8_t* body, size_t len) 
         break;
     }
     case protocol::CtrlSubType::AuthChallenge:
-        handle_auth_challenge(body + 1, len - 1);
+        // 控制端收挑战已随出站链路迁入 ControlSession（其挑战应答走
+        // 会话自己的传输）；被控监听侧收到属异常报文，忽略
         break;
     case protocol::CtrlSubType::AuthProof:
         handle_auth_proof(body + 1, len - 1);
         break;
-    case protocol::CtrlSubType::Approved: {
-        // 控制端收到同意：进入 Running。尾随 1B 附加（0=可控制 1=只读）——
-        // 旧被控端单字节 Approved（无附加）按 0 处理（双向兼容）；
-        // 只读=对端未授权键鼠：本地输入照常采集发送（省协议改动），由被控端丢弃
-        const bool peer_ro = len > 1 && body[1] != 0;
-        std::lock_guard<std::mutex> lk(mtx_);
-        read_only_ = peer_ro;
-        enter_running(false);
+    case protocol::CtrlSubType::Approved:
+        // 控制端收同意已随出站链路迁入 ControlSession；被控监听侧
+        // 收到属异常报文（未发过 REQUEST_CONNECT），忽略
         break;
-    }
     case protocol::CtrlSubType::Reject:
-        // 控制端收到拒绝：按 reason 提示（Doc13 §3.3）；拒绝属审计日志（Warn 即时落盘）。
-        // reason 原始数值随事件上抛，UI 经 friendly_reject 取映射文案（员工视图红线）
+        // 控制端收拒绝已随出站链路迁入 ControlSession（对端 REJECT 回到
+        // 会话自己的传输）；被控监听侧收到属异常报文，仅记日志不迁移状态
         SCLD_LOG(log_, LogLevel::Warn, "session",
-                 "对端拒绝 reason=" + std::to_string(static_cast<int>(len > 1 ? body[1] : 0)));
-        if (bus_ != nullptr) {
-            Evt_ConnectStateChanged e;
-            e.stage = "rejected";
-            e.alias = peer_alias_;
-            e.reject_reason = len > 1 ? static_cast<int>(body[1]) : 0;
-            e.timestamp_us = now_us();
-            bus_->publish(e);
-        }
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            reset_to_idle();
-        }
+                 "监听链路收到对端拒绝报文 reason="
+                     + std::to_string(static_cast<int>(len > 1 ? body[1] : 0))
+                     + "，忽略");
         break;
     case protocol::CtrlSubType::Close:
         close_session(CloseReason::Normal);  // 对端主动断开（Doc09 §5）
@@ -731,10 +694,11 @@ void RemoteSessionService::handle_request_connect(const protocol::RequestConnect
         return;
     }
 
-    // 单会话红线：占用中直接 REJECT(0x02)（Doc09 §3.4）
+    // 单会话红线：占用中直接 REJECT(0x02)（Doc09 §3.4）。出站会话在途
+    //（ControlSession 容器非空活动）同样 Busy——与抽取前共享状态机的口径一致
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        if (state_ != SessState::Idle) {
+        if (state_ != SessState::Idle || has_active_control()) {
             if (transport_ != nullptr) {
                 transport_->send_binary(
                     protocol::build_reject(protocol::RejectReason::SessionBusy));
@@ -874,60 +838,6 @@ void RemoteSessionService::handle_request_connect(const protocol::RequestConnect
                  "[alias=" + req.alias + "] 无人值守开关未开启，拒绝");
         break;
     }
-}
-
-void RemoteSessionService::handle_auth_challenge(const uint8_t* body, size_t len) {
-    // 控制端：salt(16B)+challenge(16B) → K=PBKDF2(password,salt) → proof=HMAC(challenge,K)
-    if (body == nullptr || len < 32 || crypto_ == nullptr) {
-        return;
-    }
-    std::string password;
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (state_ == SessState::Idle) {
-            return;
-        }
-        password = pending_connect_.password;
-        pending_connect_.password.clear();  // 瞬态：用后即清（Doc16 §2.4）
-    }
-    if (password.empty()) {
-        return;
-    }
-    // PBKDF2 10 万迭代移交线程池（Doc12 §3）：传输层回调运行于 UI 主线程，
-    // 同步派生会卡界面数百毫秒。入参按值捕获，完成后经线程安全 send 发出
-    // （tx_ FIFO + QueuedConnection 排空）；服务析构先于池 join，共享指针
-    // 按值捕获保证对象存活。密码清零后由 lambda 独占持有，发送即销毁
-    const std::string salt(reinterpret_cast<const char*>(body), 16);
-    const std::string challenge(reinterpret_cast<const char*>(body + 16), 16);
-    auto transport = transport_;
-    auto crypto = crypto_;
-    auto logger = log_;
-    const std::string sid = session_id_;
-    pbkdf2_pool_.submit([this, transport, crypto, logger, password, salt,
-                         challenge, sid] {
-        const auto t0 = std::chrono::steady_clock::now();
-        std::vector<uint8_t> key;
-        if (!crypto->derive_key(password, salt, key)) {
-            SCLD_LOG(logger, LogLevel::Error, "session",
-                     "[session_id=" + sid + "] 无人值守口令派生失败");
-            return;
-        }
-        std::vector<uint8_t> proof;
-        if (!crypto->hmac_sha256(
-                std::string(reinterpret_cast<const char*>(key.data()), key.size()),
-                challenge, proof)) {
-            return;
-        }
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count();
-        SCLD_LOG(logger, LogLevel::Info, "session",
-                 "[session_id=" + sid + "] 无人值守 proof 已计算 PBKDF2="
-                     + std::to_string(ms) + "ms 异步=1");
-        if (transport != nullptr) {
-            transport->send_binary(protocol::build_auth_proof(proof.data()));
-        }
-    });
 }
 
 void RemoteSessionService::handle_auth_proof(const uint8_t* body, size_t len) {
@@ -1093,7 +1003,6 @@ void RemoteSessionService::reset_to_idle() {
     pending_challenge_.clear();
     auth_in_flight_ = false;  // 在途校验结果由代次绑定作废（finish 比对 challenge）
     peer_alias_.clear();
-    pending_connect_ = {};
     session_id_.clear();
     // 对端审计缓存同步清（防下次会话前残留串号；approve→enter_running
     // 链条不经过本函数，不受影响）
@@ -1147,33 +1056,39 @@ void RemoteSessionService::arm_confirm_watchdog(uint64_t my_seq) {
     });
 }
 
-void RemoteSessionService::arm_outbound_watchdog(uint64_t my_seq) {
-    // 前置：调用方不持锁。代次已由调用方在锁内递增，旧看门狗 pred 已成立，
-    // 此处锁外 notify+join 让其自然退出，再拉起新线程
-    confirm_cv_.notify_all();
-    if (confirm_watchdog_.joinable()) {
-        confirm_watchdog_.join();
+// ---------------- 控制端出站会话容器（多会话第 1 步） ----------------
+
+std::shared_ptr<ControlSession> RemoteSessionService::active_control_session() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (const auto& s : sessions_) {
+        if (s->state() != ControlSession::State::Idle) {
+            return s;
+        }
     }
-    confirm_watchdog_ = std::thread([this, my_seq] {
-        std::unique_lock<std::mutex> lk(mtx_);
-        // Approved/Rejected/取消/新发起任一发生（seq 变更或离开 WaitForUser）即退
-        const bool consumed = confirm_cv_.wait_for(
-            lk, std::chrono::seconds(kOutboundWaitSec), [this, my_seq] {
-                return confirm_seq_ != my_seq || state_ != SessState::WaitForUser;
-            });
-        if (consumed || state_ != SessState::WaitForUser) {
-            return;
+    return nullptr;
+}
+
+void RemoteSessionService::sweep_finished_sessions() {
+    // erase 触发 ControlSession 析构（内部 join 看门狗线程）；仅在门面
+    // 入口（UI 线程）调用，避免在会话自身调用栈上析构对象
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+        if ((*it)->state() == ControlSession::State::Idle) {
+            it = sessions_.erase(it);
         }
-        reset_to_idle();  // 持锁调用安全（stop 均非阻塞）
-        SCLD_LOG(log_, LogLevel::Warn, "session",
-                 "等待对方确认 " + std::to_string(kOutboundWaitSec)
-                     + "s 超时（对端忙或离线），连接已取消");
-        if (bus_ != nullptr) {
-            Evt_ConnectRequestTimeout e;
-            e.timestamp_us = now_us();
-            bus_->publish(e);  // UI 收连接状态条 + 提示
+        else {
+            ++it;
         }
-    });
+    }
+}
+
+bool RemoteSessionService::has_active_control() const {
+    for (const auto& s : sessions_) {
+        if (s->state() != ControlSession::State::Idle) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace sc::localdesk
